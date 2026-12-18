@@ -1497,6 +1497,32 @@ public class MobileStockServiceAPI {
         return Response.ok(String.valueOf(__objResponse), MediaType.APPLICATION_JSON).build();
     }
 
+    private static void requireShelf(Connection conn, String warehouse, String shelf) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM ic_shelf WHERE whcode=? AND code=?")) {
+            ps.setString(1, warehouse);
+            ps.setString(2, shelf);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) throw new SQLException("ไม่พบที่เก็บ " + shelf + " ในคลัง " + warehouse);
+            }
+        }
+    }
+
+    static String lineShelf(JSONObject line, String fallback, boolean approval) {
+        // Older approval clients send location, but cart saves use location for a separate note.
+        String code = line.optString("location_code", "").trim();
+        if (code.isEmpty() && approval) code = line.optString("location", "").trim();
+        return code.isEmpty() ? fallback : code;
+    }
+
+    private static void validateShelves(Connection conn, JSONArray lines, String warehouse,
+            String fallback, boolean approval) throws SQLException {
+        java.util.Set<String> checked = new java.util.HashSet<>();
+        for (int i = 0; i < lines.length(); i++) {
+            String shelf = lineShelf(lines.getJSONObject(i), fallback, approval);
+            if (checked.add(shelf)) requireShelf(conn, warehouse, shelf);
+        }
+    }
+
     @GET
     @Path("/getItemDetail")
     public Response getItemDetail(
@@ -1510,36 +1536,29 @@ public class MobileStockServiceAPI {
         try {
 
             _routine __routine = new _routine();
-            Connection __conn = __routine._connect(strDatabaseName.toLowerCase(), _global.FILE_CONFIG(strProvider));
-            String _where = "";
-            StringBuilder __where = new StringBuilder();
-            String _whereFinal = "";
-
-            String __strQUERY1 = "select ic_code,barcode,description,unit_code,coalesce((select sum(balance_qty) as balance_qty from sml_ic_function_stock_balance_warehouse_location(now()::date, ic_code,'" + strWhCode + "','" + strLcCode + "') where ic_unit_code = unit_code),0)as balance_qty from ic_inventory_barcode where barcode= '" + strBarcode + "' limit 1";
-            System.out.println(__strQUERY1);
-            Statement __stmt1 = __conn.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_UPDATABLE);
-            ResultSet __rsHead = __stmt1.executeQuery(__strQUERY1);
-            JSONArray jsarr = new JSONArray();
-            while (__rsHead.next()) {
-
-                JSONObject obj = new JSONObject();
-
-                obj.put("barcode", __rsHead.getString("barcode"));
-                obj.put("item_code", __rsHead.getString("ic_code"));
-                obj.put("item_name", __rsHead.getString("description"));
-                obj.put("unit_code", __rsHead.getString("unit_code"));
-                float balanceQty = Float.parseFloat(__rsHead.getString("balance_qty"));
-                String formattedBalance = String.format("%.2f", balanceQty);
-                obj.put("balance_qty", formattedBalance);
-
-                jsarr.put(obj);
+            try (Connection conn = __routine._connect(strDatabaseName.toLowerCase(), _global.FILE_CONFIG(strProvider));
+                    PreparedStatement ps = conn.prepareStatement(
+                        "SELECT b.ic_code,b.barcode,b.description,b.unit_code,COALESCE((SELECT SUM(s.balance_qty) "
+                        + "FROM sml_ic_function_stock_balance_warehouse_location(now()::date,b.ic_code,?,?) s "
+                        + "WHERE s.ic_unit_code=b.unit_code),0) AS balance_qty "
+                        + "FROM ic_inventory_barcode b WHERE b.barcode=? LIMIT 1")) {
+                if (isNotNull(strLcCode)) requireShelf(conn, strWhCode, strLcCode);
+                ps.setString(1, strWhCode);
+                ps.setString(2, strLcCode == null ? "" : strLcCode);
+                ps.setString(3, strBarcode);
+                JSONArray rows = new JSONArray();
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        rows.put(new JSONObject().put("barcode", rs.getString("barcode"))
+                                .put("item_code", rs.getString("ic_code"))
+                                .put("item_name", rs.getString("description"))
+                                .put("unit_code", rs.getString("unit_code"))
+                                .put("balance_qty", String.format(Locale.ROOT, "%.2f", rs.getBigDecimal("balance_qty"))));
+                    }
+                }
+                __objResponse.put("success", true);
+                __objResponse.put("data", rows);
             }
-
-            __objResponse.put("success", true);
-            __objResponse.put("data", jsarr);
-            __rsHead.close();
-            __stmt1.close();
-            __conn.close();
         } catch (Exception ex) {
             return Response.status(400).entity("{ERROR: " + ex.getMessage() + "}").build();
         }
@@ -2321,6 +2340,7 @@ public class MobileStockServiceAPI {
             _routine routine = new _routine();
             conn = routine._connect(dbName.toLowerCase(), _global.FILE_CONFIG(provider));
             conn.setAutoCommit(false); // 🔥 START TRANSACTION
+            validateShelves(conn, details, whcode, locationcode, true);
 
             // ---------- Insert ic_trans ----------
             String sqlTrans
@@ -2377,7 +2397,7 @@ public class MobileStockServiceAPI {
                     ps.setString(15, d.getString("unit_code"));
                     ps.setBigDecimal(16, new BigDecimal(d.getString("qty")));
                     ps.setString(17, whcode);
-                    ps.setString(18, locationcode);
+                    ps.setString(18, lineShelf(d, locationcode, true));
                     ps.setString(19, branchcode);
                     ps.setString(20, d.getString("barcode"));
                     ps.addBatch();
@@ -2463,8 +2483,11 @@ public class MobileStockServiceAPI {
             _routine routine = new _routine();
             conn = routine._connect(dbName.toLowerCase(), _global.FILE_CONFIG(provider));
             conn.setAutoCommit(false); // 🔥 START TRANSACTION
+            validateShelves(conn, details, whcode, locationcode, true);
 
-            // ---------- Insert ic_trans_detail ----------
+            // The import format has a shelf only on its header. Keep one header per shelf.
+            java.util.Map<String, String> refs = new java.util.LinkedHashMap<>();
+            java.util.Map<String, BigDecimal> totals = new java.util.LinkedHashMap<>();
             String sqlDetail
                     = "INSERT INTO barcode_import_list_detail ("
                     + "doc_no, doc_date, doc_time, "
@@ -2472,19 +2495,22 @@ public class MobileStockServiceAPI {
                     + ") VALUES ("
                     + " ?, ?, ?, ?, ?, ?, ?  "
                     + ")";
-            double sum_qty = 0;
             try (PreparedStatement ps = conn.prepareStatement(sqlDetail)) {
                 for (int i = 0; i < details.length(); i++) {
                     JSONObject d = details.getJSONObject(i);
-
-                    ps.setString(1, docref);
+                    String shelf = lineShelf(d, locationcode, true);
+                    if (!refs.containsKey(shelf)) {
+                        refs.put(shelf, refs.isEmpty() ? docref : docref + "-" + (refs.size() + 1));
+                    }
+                    BigDecimal qty = new BigDecimal(d.getString("qty"));
+                    totals.merge(shelf, qty, BigDecimal::add);
+                    ps.setString(1, refs.get(shelf));
                     ps.setDate(2, java.sql.Date.valueOf(docdate));
                     ps.setString(3, doctime);
                     ps.setString(4, d.getString("item_code"));
                     ps.setString(5, d.getString("unit_code"));
-                    ps.setBigDecimal(6, new BigDecimal(d.getString("qty")));
+                    ps.setBigDecimal(6, qty);
                     ps.setString(7, d.getString("barcode"));
-                    sum_qty += Double.parseDouble(d.getString("qty"));
 
                     ps.addBatch();
                 }
@@ -2498,14 +2524,18 @@ public class MobileStockServiceAPI {
                     + "VALUES (?, ?, ?, ?, ?,?,?)";
 
             try (PreparedStatement ps = conn.prepareStatement(sqlTrans)) {
-                ps.setString(1, usercode);
-                ps.setString(2, docref);
-                ps.setDate(3, java.sql.Date.valueOf(docdate));
-                ps.setString(4, doctime);
-                ps.setDouble(5, sum_qty);
-                ps.setString(6, whcode);
-                ps.setString(7, locationcode);
-                ps.executeUpdate();
+                for (String shelf : refs.keySet()) {
+                    ps.setString(1, usercode);
+                    ps.setString(2, refs.get(shelf));
+                    ps.setDate(3, java.sql.Date.valueOf(docdate));
+                    ps.setString(4, doctime);
+                    ps.setBigDecimal(5, totals.get(shelf));
+                    ps.setString(6, whcode);
+                    ps.setString(7, shelf);
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+                response.put("shelf_refs", new JSONObject(refs));
             }
 
             // ---------- Update msc_cart ----------
@@ -2589,6 +2619,7 @@ public class MobileStockServiceAPI {
             _routine routine = new _routine();
             conn = routine._connect(dbName.toLowerCase(), _global.FILE_CONFIG(provider));
             conn.setAutoCommit(false); // 🔥 START TRANSACTION
+            validateShelves(conn, details, whcode, locationcode, true);
 
             // ---------- Insert ic_trans ----------
             String sqlTrans
@@ -2651,7 +2682,7 @@ public class MobileStockServiceAPI {
                     ps.setString(15, d.getString("unit_code"));
                     ps.setBigDecimal(16, new BigDecimal(d.getString("qty")));
                     ps.setString(17, whcode);
-                    ps.setString(18, locationcode);
+                    ps.setString(18, lineShelf(d, locationcode, true));
                     ps.setString(19, branchcode);
                     ps.setString(20, towhcode);
                     ps.setString(21, tolocationcode);
@@ -2742,6 +2773,7 @@ public class MobileStockServiceAPI {
             _routine routine = new _routine();
             conn = routine._connect(dbName.toLowerCase(), _global.FILE_CONFIG(provider));
             conn.setAutoCommit(false); // 🔥 START TRANSACTION
+            validateShelves(conn, details, whcode, locationcode, true);
 
             // ---------- Insert ic_trans ----------
             // โอนออก
@@ -2828,7 +2860,7 @@ public class MobileStockServiceAPI {
                     ps.setString(15, d.getString("unit_code"));
                     ps.setBigDecimal(16, new BigDecimal(d.getString("qty")));
                     ps.setString(17, whcode);
-                    ps.setString(18, locationcode);
+                    ps.setString(18, lineShelf(d, locationcode, true));
                     ps.setString(19, branchcode);
                     ps.setString(20, towhcode);
                     ps.setString(21, tolocationcode);
@@ -2879,7 +2911,7 @@ public class MobileStockServiceAPI {
                     ps.setString(18, tolocationcode);
                     ps.setString(19, branchcode);
                     ps.setString(20, whcode);
-                    ps.setString(21, locationcode);
+                    ps.setString(21, lineShelf(d, locationcode, true));
                     ps.addBatch();
                 }
                 ps.executeBatch();
@@ -4725,7 +4757,7 @@ public class MobileStockServiceAPI {
                 obj.put("wh_code", __rsHead.getString("wh_code"));
                 obj.put("location_code", __rsHead.getString("location_code"));
                 obj.put("qty", __rsHead.getInt("qty"));
-                obj.put("balance_qty", __rsHead.getInt("balance_qty"));
+                obj.put("balance_qty", __rsHead.getDouble("balance_qty"));
                 obj.put("diff_qty", __rsHead.getInt("diff_qty"));
                 obj.put("is_approve", __rsHead.getInt("is_approve"));
                 obj.put("is_no_stock", __rsHead.getInt("is_no_stock"));
@@ -4813,7 +4845,7 @@ public class MobileStockServiceAPI {
             }
 
             String __strQUERYdetail = "insert into msc_cart_detail (doc_no,barcode,item_code,unit_code,wh_code,location_code,qty,balance_qty,diff_qty,is_approve,location,is_no_stock,line_number) "
-                    + "select '" + docno + "',barcode,item_code,unit_code,'" + whcode + "','" + locationcode + "',sum(qty) as qty,MAX(balance_qty) AS balance_qty,MAX(balance_qty) - SUM(qty) AS diff_qty,0,STRING_AGG(COALESCE(NULLIF(location, ''), NULL), ', ') AS location,min(is_no_stock),MAX(line_number) from msc_cart_detail where doc_no in (" + docNoIn + ") group by item_code,unit_code,barcode ";
+                    + "select '" + docno + "',barcode,item_code,unit_code,'" + whcode + "',COALESCE(NULLIF(location_code,''),'" + locationcode + "'),sum(qty) as qty,MAX(balance_qty) AS balance_qty,MAX(balance_qty) - SUM(qty) AS diff_qty,0,STRING_AGG(COALESCE(NULLIF(location, ''), NULL), ', ') AS location,min(is_no_stock),MAX(line_number) from msc_cart_detail where doc_no in (" + docNoIn + ") group by item_code,unit_code,barcode,COALESCE(NULLIF(location_code,''),'" + locationcode + "') ";
             System.out.println("__strQUERYdetail " + __strQUERYdetail);
             Statement __stmtdetail = __conn.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_UPDATABLE);
             __stmtdetail.executeUpdate(__strQUERYdetail);
@@ -5145,33 +5177,41 @@ public class MobileStockServiceAPI {
         try {
 
             _routine __routine = new _routine();
-            Connection __conn = __routine._connect(strDatabaseName.toLowerCase(), _global.FILE_CONFIG(strProvider));
-
-            String __strQUERY1 = "delete from msc_cart_detail where doc_no='" + docno + "' ";
-
-            Statement __stmt1 = __conn.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_UPDATABLE);
-            __stmt1.executeUpdate(__strQUERY1);
-
-            for (int i = 0; i < items.length(); i++) {
-                JSONObject objJSDataItem = items.getJSONObject(i);
-
-                String is_no_stock = objJSDataItem.optString("is_no_stock", "0");
-                String line_number = objJSDataItem.optString("line_number", "0");
-                String location = objJSDataItem.has("location") ? objJSDataItem.getString("location") : "";
-
-                String __strQUERYz = "insert into msc_cart_detail (doc_no,barcode,item_code,unit_code,wh_code,location_code,qty,balance_qty,diff_qty,is_approve,location,is_no_stock,line_number) "
-                        + "values ('" + docno + "','" + objJSDataItem.getString("barcode") + "','" + objJSDataItem.getString("item_code") + "','" + objJSDataItem.getString("unit_code") + "','" + whcode + "','" + locationcode + "','" + objJSDataItem.getInt("qty") + "','" + objJSDataItem.get("balance_qty") + "','" + objJSDataItem.getInt("diff_qty") + "','" + objJSDataItem.getInt("is_approve") + "','" + location + "','" + is_no_stock + "','" + line_number + "');";
-                System.out.println("" + __strQUERYz);
-                Statement __stmtz;
-                __stmtz = __conn.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_UPDATABLE);
-                __stmtz.executeUpdate(__strQUERYz);
-                __stmtz.close();
+            try (Connection conn = __routine._connect(strDatabaseName.toLowerCase(), _global.FILE_CONFIG(strProvider))) {
+                conn.setAutoCommit(false);
+                try (PreparedStatement remove = conn.prepareStatement("DELETE FROM msc_cart_detail WHERE doc_no=?");
+                        PreparedStatement insert = conn.prepareStatement(
+                            "INSERT INTO msc_cart_detail (doc_no,barcode,item_code,unit_code,wh_code,location_code,"
+                            + "qty,balance_qty,diff_qty,is_approve,location,is_no_stock,line_number) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+                    validateShelves(conn, items, whcode, locationcode, false);
+                    remove.setString(1, docno);
+                    remove.executeUpdate();
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject line = items.getJSONObject(i);
+                        insert.setString(1, docno);
+                        insert.setString(2, line.getString("barcode"));
+                        insert.setString(3, line.getString("item_code"));
+                        insert.setString(4, line.getString("unit_code"));
+                        insert.setString(5, whcode);
+                        insert.setString(6, lineShelf(line, locationcode, false));
+                        insert.setInt(7, line.getInt("qty"));
+                        insert.setBigDecimal(8, new BigDecimal(line.get("balance_qty").toString()));
+                        insert.setInt(9, line.getInt("diff_qty"));
+                        insert.setInt(10, line.getInt("is_approve"));
+                        insert.setString(11, line.optString("location", ""));
+                        insert.setInt(12, line.optInt("is_no_stock", 0));
+                        insert.setInt(13, line.optInt("line_number", i));
+                        insert.addBatch();
+                    }
+                    insert.executeBatch();
+                    conn.commit();
+                } catch (Exception error) {
+                    conn.rollback();
+                    throw error;
+                }
             }
-
             __objResponse.put("success", true);
             __objResponse.put("data", "success");
-            __conn.close();
-            __stmt1.close();
         } catch (Exception ex) {
             __objResponse.put("message", ex.getMessage());
             return Response.status(400).entity(String.valueOf(__objResponse)).build();

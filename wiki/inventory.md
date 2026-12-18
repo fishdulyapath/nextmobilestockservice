@@ -4,6 +4,13 @@
 
 อ้างอิง [MobileStockServiceAPI.java](../src/java/MobileStockServiceApi/MobileStockServiceAPI.java) ค้นด้วยชื่อ path เพื่อเปิดทั้งการอ่าน JSON และ SQL ในจุดเดียว
 
+## ที่เก็บรายบรรทัด
+
+getItemDetail รับ barcode ที่แยกส่วน # ออกแล้ว ตรวจ lccode กับ ic_shelf ของคลังและอ่านยอดตามคลัง/ที่เก็บ saveCartDetail ตรวจ location_code ก่อนแทนรายการใน transaction เดียว เก็บใน msc_cart_detail.location_code และแยกกลุ่มตามที่เก็บใน mergeCart เมื่ออนุมัติ lineShelf อ่าน location_code หรือ location จาก Flutter แล้วจึงใช้ locationcode หัวเอกสารเมื่อไม่มีค่า
+
+- ตรวจนับ 76 ขอโอน 124 และโอนออก 72 เขียนต้นทางที่ ic_trans_detail.shelf_code ขอโอนและโอนออกใช้ shelf_code_2 เป็นปลายทาง โอนเข้า 70 สลับทิศ
+- แฮนเฮลด์ใช้ barcode_import_list.shelf_code แยกใบตามที่เก็บใน transaction เดียว ใบแรกใช้ docref เดิมและบันทึกลง msc_cart.doc_ref ใบต่อไปเติม -2, -3 ตามลำดับ ตรวจเลขทั้งหมดใน shelf_refs ระวังความยาวเลขเอกสารและเลขซ้ำ
+
 ## ไล่เอกสารหายหรือยอดผิด
 
 1. ตรวจ provider, dbname, branchcode, transflag และ search ของ getCartList เทียบกับ doc_no ใน msc_cart ตัวกรองจาก Flutter คือ 0 ตรวจนับ, 1 ขอโอน, 2 โอน, 4 แฮนเฮลด์ ไม่ใช่ status และไม่ใช่ trans_flag ของรายการขาย ERP
